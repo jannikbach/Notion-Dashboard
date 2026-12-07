@@ -1,0 +1,20 @@
+{
+  "name": "Notion-Dashboard",
+  "version": "2.0.0",
+  "description": "Interaktives 4x6 Habit-Dashboard mit Optimistic UI, Undo & Wochenansicht",
+  "icon": "square.grid.2x2.fill",
+  "color": "#44A971",
+  "entry": "index.tsx",
+  "runInApp": false,
+  "intentInputTypes": [
+    "text"
+  ],
+  "localizedNames": {
+    "de": "Notion-Dashboard",
+    "en": "Notion-Dashboard"
+  },
+  "localizedDescriptions": {
+    "de": "4x6 Habit-Dashboard mit Sofort-Feedback, Undo & Wochenansicht",
+    "en": "4x6 habit dashboard with instant optimistic UI, undo & weekly view"
+  }
+}
