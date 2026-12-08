@@ -27,6 +27,11 @@ export const DashboardActionIntent = AppIntentManager.register({
   name: "DashboardActionIntent",
   protocol: AppIntentProtocol.AppIntent,
   perform: async (payload: string) => {
+    try {
+      HapticFeedback.mediumImpact()
+    } catch {
+      // Ignored if iOS WidgetExtension blocks background haptics
+    }
     const token = getSavedToken()
     if (!token) {
       setLastActionError("Kein Token gespeichert – öffne Notion-Dashboard in Scripting.")

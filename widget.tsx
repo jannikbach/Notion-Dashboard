@@ -7,6 +7,7 @@ import {
   Script,
   Spacer,
   Text,
+  Toggle,
   VStack,
   Widget,
   ZStack,
@@ -196,8 +197,10 @@ function InteractiveHabitTile({
   const intentPayload = habit.todayCount > 0 ? `dec:${habit.id}` : `add:${habit.id}`
 
   return (
-    <Button
+    <Toggle
+      value={habit.todayCount > 0}
       intent={DashboardActionIntent(intentPayload)}
+      toggleStyle="button"
       buttonStyle="plain"
     >
       <HStack
@@ -232,7 +235,7 @@ function InteractiveHabitTile({
           </Text>
         </HStack>
       </HStack>
-    </Button>
+    </Toggle>
   )
 }
 
