@@ -4,7 +4,6 @@ import {
   HStack,
   Image,
   RoundedRectangle,
-  Script,
   Spacer,
   Text,
   Toggle,
@@ -589,8 +588,6 @@ async function render() {
       <ErrorWidgetView message={e?.message || "Dashboard nicht verfügbar."} />,
       { policy: "after", date: nextRefresh }
     )
-  } finally {
-    Script.exit()
   }
 }
 

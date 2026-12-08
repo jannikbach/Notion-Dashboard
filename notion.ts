@@ -5,6 +5,18 @@ export const LAST_ERROR_KEY = "notion.habit-dashboard.last-error.v2"
 export const SNAPSHOT_KEY = "notion.habit-dashboard.snapshot.v2"
 export const OPTIMISTIC_TS_KEY = "notion.habit-dashboard.optimistic-ts.v2"
 export const OP_SEQ_KEY = "notion.habit-dashboard.op-seq.v2"
+export const PENDING_OPS_KEY = "notion.habit-dashboard.pending-ops.v2"
+
+export interface PendingHabitOp {
+  opId: number
+  habitId: string
+  kind: "add" | "dec"
+  queuedAt: number
+  sendingAt?: number
+}
+
+const SENDING_CLAIM_TTL_MS = 12000
+let inMemoryFlushChain: Promise<void> = Promise.resolve()
 
 export const HABITS_ID = "42eb04c0-d637-8139-992a-000bb06d8c4b"
 export const LOG_ID = "42eb04c0-d637-8139-b1c6-000bdd4dc75e"
@@ -126,9 +138,46 @@ export function clearOptimisticRender(): void {
 export function isOptimisticWindowActive(): boolean {
   const ts = Storage.get<number>(OPTIMISTIC_TS_KEY)
   if (!ts) return false
-  if (Date.now() - ts < 4500) return true
+  if (Date.now() - ts < 15000) return true
   Storage.remove(OPTIMISTIC_TS_KEY)
   return false
+}
+
+export function getPendingHabitOps(): PendingHabitOp[] {
+  const list = Storage.get<PendingHabitOp[]>(PENDING_OPS_KEY)
+  return Array.isArray(list) ? list : []
+}
+
+function savePendingHabitOps(ops: PendingHabitOp[]): void {
+  if (ops.length === 0) {
+    Storage.remove(PENDING_OPS_KEY)
+  } else {
+    Storage.set(PENDING_OPS_KEY, ops)
+  }
+}
+
+export function enqueuePendingHabitOp(habitId: string, kind: "add" | "dec"): void {
+  const nowTs = Date.now()
+  const ops = getPendingHabitOps()
+  // If user tapped "+" then "-" before "+" even started sending, cancel them out cleanly!
+  if (kind === "dec") {
+    for (let i = ops.length - 1; i >= 0; i--) {
+      const o = ops[i]
+      const isClaimed = Boolean(o.sendingAt && nowTs - o.sendingAt < SENDING_CLAIM_TTL_MS)
+      if (o.habitId === habitId && o.kind === "add" && !isClaimed) {
+        ops.splice(i, 1)
+        savePendingHabitOps(ops)
+        return
+      }
+    }
+  }
+  ops.push({
+    opId: nextOpSeq(),
+    habitId,
+    kind,
+    queuedAt: nowTs,
+  })
+  savePendingHabitOps(ops)
 }
 
 export function nextOpSeq(): number {
@@ -371,12 +420,114 @@ export async function fetchFreshSnapshot(token: string, now: Date): Promise<Cach
     }
   }
 
+  // Overlay any not-yet-flushed background queue ops onto today's count
+  for (const op of getPendingHabitOps()) {
+    const h = byID.get(op.habitId)
+    if (h) {
+      if (op.kind === "add") {
+        h.weekCounts[todayWeekdayIndex] = (h.weekCounts[todayWeekdayIndex] ?? 0) + 1
+      } else {
+        h.weekCounts[todayWeekdayIndex] = Math.max(0, (h.weekCounts[todayWeekdayIndex] ?? 0) - 1)
+      }
+    }
+  }
+
   return {
     todayUtc,
     todayWeekdayIndex,
     habits,
     updatedAt: Date.now(),
   }
+}
+
+export async function flushPendingHabitOps(
+  token: string,
+  onFatalErrorReload?: () => void
+): Promise<void> {
+  const run = inMemoryFlushChain.then(async () => {
+    for (let guard = 0; guard < 25; guard++) {
+      const nowTs = Date.now()
+      const ops = getPendingHabitOps()
+      const nextIdx = ops.findIndex(
+        (o) => !o.sendingAt || nowTs - o.sendingAt >= SENDING_CLAIM_TTL_MS
+      )
+      if (nextIdx === -1) break
+
+      const target = { ...ops[nextIdx], sendingAt: nowTs }
+      ops[nextIdx] = target
+      savePendingHabitOps(ops)
+
+      try {
+        if (target.kind === "add") {
+          const createdId = await createHabitLog(token, target.habitId)
+          if (createdId) {
+            const latestSnap = getCachedSnapshot(new Date())
+            const h = latestSnap?.habits.find((item) => item.id === target.habitId)
+            if (latestSnap && h) {
+              const pendingIdx = h.todayPageIds.indexOf("pending")
+              if (pendingIdx >= 0) {
+                h.todayPageIds[pendingIdx] = createdId
+              } else {
+                h.todayPageIds.push(createdId)
+              }
+              saveSnapshot(latestSnap)
+            }
+          }
+        } else {
+          let pageIdToArchive: string | null = null
+          const latestSnap = getCachedSnapshot(new Date())
+          const h = latestSnap?.habits.find((item) => item.id === target.habitId)
+          if (h && h.todayPageIds.length > 0) {
+            const candidate = h.todayPageIds.pop() || null
+            if (latestSnap) saveSnapshot(latestSnap)
+            if (candidate && candidate !== "pending") {
+              pageIdToArchive = candidate
+            }
+          }
+          if (!pageIdToArchive) {
+            const freshLookup = await fetchFreshSnapshot(token, new Date())
+            const freshHabit = freshLookup.habits.find((item) => item.id === target.habitId)
+            pageIdToArchive = freshHabit?.todayPageIds.pop() || null
+          }
+          if (pageIdToArchive) {
+            await archiveHabitLog(token, pageIdToArchive)
+          }
+        }
+
+        const remaining = getPendingHabitOps().filter((o) => o.opId !== target.opId)
+        savePendingHabitOps(remaining)
+        setLastActionError(null)
+      } catch (e: any) {
+        const msg = String(e?.message || "Fehler beim Speichern in Notion.")
+        const isPermOrAuth =
+          msg.includes("Token") || msg.includes("Schreibrecht") || msg.includes("Löschen braucht") || msg.includes("HTTP 4")
+
+        if (isPermOrAuth) {
+          const remaining = getPendingHabitOps().filter((o) => o.opId !== target.opId)
+          savePendingHabitOps(remaining)
+          setLastActionError(msg)
+          try {
+            clearOptimisticRender()
+            const rollback = await fetchFreshSnapshot(token, new Date())
+            saveSnapshot(rollback)
+            markOptimisticRender()
+          } catch {
+            // ignore offline
+          }
+          onFatalErrorReload?.()
+        } else {
+          const updated = getPendingHabitOps().map((o) =>
+            o.opId === target.opId ? { ...o, sendingAt: undefined } : o
+          )
+          savePendingHabitOps(updated)
+          break
+        }
+      }
+    }
+  })
+
+  inMemoryFlushChain = run.catch(() => {})
+  await run
 }
 
 export function markWeekCell(h: WeekHabitRow, dayIndex: number, todayIndex: number): string {
@@ -503,6 +654,7 @@ export async function loadDashboardData(token: string, now: Date, allowOptimisti
     }
   }
 
+  await flushPendingHabitOps(token)
   const fresh = await fetchFreshSnapshot(token, now)
   saveSnapshot(fresh)
   return snapshotToDashboardData(fresh)
