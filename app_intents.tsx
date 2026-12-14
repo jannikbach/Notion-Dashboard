@@ -1,12 +1,12 @@
 import { AppIntentManager, AppIntentProtocol, Widget } from "scripting"
 import {
-  enqueuePendingHabitOp,
   fetchFreshSnapshot,
-  flushPendingHabitOps,
   getCachedSnapshot,
   getSavedToken,
   markOptimisticRender,
+  reconcileHabitTargets,
   saveSnapshot,
+  setDesiredHabitTarget,
   setLastActionError,
 } from "./notion"
 
@@ -17,8 +17,8 @@ import {
  * - "dec:<habitId>"
  *
  * NOTE: iOS WidgetKit holds off redrawing the widget UI until `perform()` returns!
- * Therefore `add:` and `dec:` update Storage + durable PendingQueue synchronously (~2ms),
- * call `Widget.reloadAll()`, trigger `void flushPendingHabitOps(...)` without `await`,
+ * Therefore `add:` and `dec:` update Storage + durable DesiredTarget synchronously (~2ms),
+ * call `Widget.reloadAll()`, trigger `void reconcileHabitTargets(...)` without `await`,
  * and return immediately for ~50-100ms UI responsiveness!
  */
 export const DashboardActionIntent = AppIntentManager.register({
@@ -34,7 +34,7 @@ export const DashboardActionIntent = AppIntentManager.register({
 
     if (!payload || payload === "refresh") {
       try {
-        await flushPendingHabitOps(token)
+        await reconcileHabitTargets(token, { waitForLock: true })
         const fresh = await fetchFreshSnapshot(token, new Date())
         saveSnapshot(fresh)
         setLastActionError(null)
@@ -59,32 +59,58 @@ export const DashboardActionIntent = AppIntentManager.register({
       const h = snap.habits.find((item) => item.id === habitId)
       if (h) {
         const ti = snap.todayWeekdayIndex
+        const currentCount = h.weekCounts[ti] ?? 0
+        let nextCount: number
         if (isAdd) {
-          h.weekCounts[ti] = (h.weekCounts[ti] ?? 0) + 1
-          h.todayPageIds.push("pending")
-          enqueuePendingHabitOp(habitId, "add")
-        } else if (isDec && (h.weekCounts[ti] ?? 0) > 0) {
-          h.weekCounts[ti] = Math.max(0, (h.weekCounts[ti] ?? 0) - 1)
-          enqueuePendingHabitOp(habitId, "dec")
+          nextCount = h.counter ? currentCount + 1 : 1
         } else {
-          return
+          if (currentCount <= 0) return
+          nextCount = h.counter ? Math.max(0, currentCount - 1) : 0
         }
 
+        h.weekCounts[ti] = nextCount
         snap.updatedAt = Date.now()
         saveSnapshot(snap)
+        setDesiredHabitTarget(habitId, snap.todayUtc, nextCount)
         setLastActionError(null)
         markOptimisticRender()
         Widget.reloadAll()
-        void flushPendingHabitOps(token, () => Widget.reloadAll())
+        void reconcileHabitTargets(token, {
+          waitForLock: false,
+          onFatalErrorReload: () => Widget.reloadAll(),
+        })
         return
       }
     }
 
     // Fallback only if no cache existed yet today (e.g. first tap right after midnight before first render)
-    enqueuePendingHabitOp(habitId, isAdd ? "add" : "dec")
-    await flushPendingHabitOps(token)
     try {
-      const fresh = await fetchFreshSnapshot(token, new Date())
+      await reconcileHabitTargets(token, { waitForLock: true })
+      const fresh = await fetchFreshSnapshot(token, now)
+      const h = fresh.habits.find((item) => item.id === habitId)
+      if (h) {
+        const ti = fresh.todayWeekdayIndex
+        const currentCount = h.weekCounts[ti] ?? 0
+        const nextCount = isAdd
+          ? h.counter
+            ? currentCount + 1
+            : 1
+          : h.counter
+            ? Math.max(0, currentCount - 1)
+            : 0
+        h.weekCounts[ti] = nextCount
+        fresh.updatedAt = Date.now()
+        saveSnapshot(fresh)
+        setDesiredHabitTarget(habitId, fresh.todayUtc, nextCount)
+        setLastActionError(null)
+        markOptimisticRender()
+        Widget.reloadAll()
+        await reconcileHabitTargets(token, {
+          waitForLock: true,
+          onFatalErrorReload: () => Widget.reloadAll(),
+        })
+        return
+      }
       saveSnapshot(fresh)
       markOptimisticRender()
     } catch (e: any) {

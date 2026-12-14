@@ -19,6 +19,7 @@ import {
   DAYS,
   getLastActionError,
   getSavedToken,
+  hasPendingHabitTargets,
   loadDashboardData,
   markWeekCell,
   shortDateFmt,
@@ -566,19 +567,21 @@ function DashboardWidgetView({
 }
 
 async function render() {
-  const nextRefresh = new Date(Date.now() + 5 * 60 * 1000)
+  const defaultNextRefresh = new Date(Date.now() + 5 * 60 * 1000)
   try {
     const token = getSavedToken()
     if (!token) {
       Widget.present(
         <ErrorWidgetView message="Öffne „Notion-Dashboard“ einmal in der Scripting-App, um deinen Notion-Schreibtoken zu speichern." />,
-        { policy: "after", date: nextRefresh }
+        { policy: "after", date: defaultNextRefresh }
       )
       return
     }
     const now = new Date()
     const data = await loadDashboardData(token, now, true)
     const actionError = getLastActionError()
+    const refreshDelayMs = hasPendingHabitTargets(now) ? 45 * 1000 : 5 * 60 * 1000
+    const nextRefresh = new Date(Date.now() + refreshDelayMs)
     Widget.present(<DashboardWidgetView data={data} now={now} actionError={actionError} />, {
       policy: "after",
       date: nextRefresh,
@@ -586,7 +589,7 @@ async function render() {
   } catch (e: any) {
     Widget.present(
       <ErrorWidgetView message={e?.message || "Dashboard nicht verfügbar."} />,
-      { policy: "after", date: nextRefresh }
+      { policy: "after", date: defaultNextRefresh }
     )
   }
 }

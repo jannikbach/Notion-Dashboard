@@ -13,6 +13,7 @@ import {
   Widget,
 } from "scripting"
 import {
+  clearOptimisticRender,
   fetchFreshSnapshot,
   getSavedToken,
   markOptimisticRender,
@@ -98,6 +99,7 @@ function SettingsView() {
           <Button
             title="Homescreen-Widgets jetzt neu laden"
             action={() => {
+              clearOptimisticRender()
               setLastActionError(null)
               Widget.reloadAll()
               setStatusMsg("Reload-Signal an den Homescreen gesendet.")

@@ -5,18 +5,46 @@ export const LAST_ERROR_KEY = "notion.habit-dashboard.last-error.v2"
 export const SNAPSHOT_KEY = "notion.habit-dashboard.snapshot.v2"
 export const OPTIMISTIC_TS_KEY = "notion.habit-dashboard.optimistic-ts.v2"
 export const OP_SEQ_KEY = "notion.habit-dashboard.op-seq.v2"
-export const PENDING_OPS_KEY = "notion.habit-dashboard.pending-ops.v2"
 
-export interface PendingHabitOp {
-  opId: number
+// v3 idempotent target-count sync keys (replaces legacy non-idempotent v2 delta queue)
+export const DESIRED_TARGETS_KEY = "notion.habit-dashboard.desired-targets.v3"
+export const RECENT_MUTATIONS_KEY = "notion.habit-dashboard.recent-mutations.v3"
+export const SYNC_LOCK_KEY = "notion.habit-dashboard.sync-lock.v3"
+const LEGACY_PENDING_OPS_KEY = "notion.habit-dashboard.pending-ops.v2"
+
+export interface DesiredHabitTarget {
   habitId: string
-  kind: "add" | "dec"
-  queuedAt: number
-  sendingAt?: number
+  todayUtc: number
+  targetCount: number
+  updatedAt: number
+  rev: number
 }
 
-const SENDING_CLAIM_TTL_MS = 12000
-let inMemoryFlushChain: Promise<void> = Promise.resolve()
+interface RecentCreatedPage {
+  id: string
+  habitId: string
+  ts: number
+}
+
+interface RecentArchivedPage {
+  id: string
+  ts: number
+}
+
+interface RecentTodayMutations {
+  todayUtc: number
+  created: RecentCreatedPage[]
+  archived: RecentArchivedPage[]
+}
+
+interface SyncLease {
+  ownerId: string
+  expiresAt: number
+}
+
+const SYNC_LEASE_TTL_MS = 12000
+const INDEX_LAG_GRACE_MS = 60000
+let inMemorySyncChain: Promise<void> = Promise.resolve()
 
 export const HABITS_ID = "42eb04c0-d637-8139-992a-000bb06d8c4b"
 export const LOG_ID = "42eb04c0-d637-8139-b1c6-000bdd4dc75e"
@@ -90,6 +118,23 @@ export interface DashboardData {
   weekRows: WeekHabitRow[]
 }
 
+function normId(id: string): string {
+  return id.replace(/-/g, "").toLowerCase()
+}
+
+function sleepMs(ms: number): Promise<void> {
+  if (typeof setTimeout === "function") {
+    return new Promise((resolve) => setTimeout(resolve, ms))
+  }
+  return Promise.resolve()
+}
+
+function clearLegacyPendingQueue(): void {
+  if (Storage.get(LEGACY_PENDING_OPS_KEY) !== undefined && Storage.get(LEGACY_PENDING_OPS_KEY) !== null) {
+    Storage.remove(LEGACY_PENDING_OPS_KEY)
+  }
+}
+
 export function getSavedToken(): string | null {
   return Keychain.get(TOKEN_KEY)
 }
@@ -143,70 +188,239 @@ export function isOptimisticWindowActive(): boolean {
   return false
 }
 
-export function getPendingHabitOps(): PendingHabitOp[] {
-  const list = Storage.get<PendingHabitOp[]>(PENDING_OPS_KEY)
-  return Array.isArray(list) ? list : []
-}
-
-function savePendingHabitOps(ops: PendingHabitOp[]): void {
-  if (ops.length === 0) {
-    Storage.remove(PENDING_OPS_KEY)
-  } else {
-    Storage.set(PENDING_OPS_KEY, ops)
-  }
-}
-
-export function enqueuePendingHabitOp(habitId: string, kind: "add" | "dec"): void {
-  const nowTs = Date.now()
-  const ops = getPendingHabitOps()
-  // If user tapped "+" then "-" before "+" even started sending, cancel them out cleanly!
-  if (kind === "dec") {
-    for (let i = ops.length - 1; i >= 0; i--) {
-      const o = ops[i]
-      const isClaimed = Boolean(o.sendingAt && nowTs - o.sendingAt < SENDING_CLAIM_TTL_MS)
-      if (o.habitId === habitId && o.kind === "add" && !isClaimed) {
-        ops.splice(i, 1)
-        savePendingHabitOps(ops)
-        return
-      }
-    }
-  }
-  ops.push({
-    opId: nextOpSeq(),
-    habitId,
-    kind,
-    queuedAt: nowTs,
-  })
-  savePendingHabitOps(ops)
-}
-
 export function nextOpSeq(): number {
   const seq = (Storage.get<number>(OP_SEQ_KEY) ?? 0) + 1
   Storage.set(OP_SEQ_KEY, seq)
   return seq
 }
 
-export function currentOpSeq(): number {
-  return Storage.get<number>(OP_SEQ_KEY) ?? 0
-}
+export function getDesiredHabitTargets(todayUtc: number): Record<string, DesiredHabitTarget> {
+  clearLegacyPendingQueue()
+  const raw = Storage.get<Record<string, DesiredHabitTarget>>(DESIRED_TARGETS_KEY)
+  if (!raw || typeof raw !== "object") return {}
 
-export function areSnapshotsEqual(a: CachedSnapshot | null, b: CachedSnapshot): boolean {
-  if (!a || a.todayUtc !== b.todayUtc || a.habits.length !== b.habits.length) {
-    return false
-  }
-  for (let i = 0; i < a.habits.length; i++) {
-    const ha = a.habits[i]
-    const hb = b.habits[i]
-    if (ha.id !== hb.id || ha.name !== hb.name || ha.mode !== hb.mode) return false
-    for (let d = 0; d < 7; d++) {
-      if ((ha.weekCounts[d] ?? 0) !== (hb.weekCounts[d] ?? 0)) return false
+  const valid: Record<string, DesiredHabitTarget> = {}
+  let hadStale = false
+  for (const [k, v] of Object.entries(raw)) {
+    if (
+      v &&
+      typeof v.habitId === "string" &&
+      v.todayUtc === todayUtc &&
+      typeof v.targetCount === "number" &&
+      Number.isFinite(v.targetCount)
+    ) {
+      valid[k] = v
+    } else {
+      hadStale = true
     }
   }
+
+  if (hadStale) {
+    saveDesiredHabitTargets(valid)
+  }
+  return valid
+}
+
+function saveDesiredHabitTargets(targets: Record<string, DesiredHabitTarget>): void {
+  if (Object.keys(targets).length === 0) {
+    Storage.remove(DESIRED_TARGETS_KEY)
+  } else {
+    Storage.set(DESIRED_TARGETS_KEY, targets)
+  }
+}
+
+export function hasPendingHabitTargets(now: Date): boolean {
+  return Object.keys(getDesiredHabitTargets(dateKey(now))).length > 0
+}
+
+export function setDesiredHabitTarget(
+  habitId: string,
+  todayUtc: number,
+  targetCount: number
+): DesiredHabitTarget {
+  const clamped = Math.max(0, Math.floor(targetCount))
+  const targets = getDesiredHabitTargets(todayUtc)
+  const entry: DesiredHabitTarget = {
+    habitId,
+    todayUtc,
+    targetCount: clamped,
+    updatedAt: Date.now(),
+    rev: nextOpSeq(),
+  }
+  targets[habitId] = entry
+  saveDesiredHabitTargets(targets)
+  return entry
+}
+
+function clearDesiredHabitTargetIfRevMatches(
+  habitId: string,
+  todayUtc: number,
+  expectedRev: number
+): boolean {
+  const targets = getDesiredHabitTargets(todayUtc)
+  const cur = targets[habitId]
+  if (!cur) return true
+  if (cur.rev !== expectedRev) return false
+  delete targets[habitId]
+  saveDesiredHabitTargets(targets)
   return true
 }
 
+function getRecentMutations(todayUtc: number): RecentTodayMutations {
+  const nowTs = Date.now()
+  const raw = Storage.get<RecentTodayMutations>(RECENT_MUTATIONS_KEY)
+  if (!raw || raw.todayUtc !== todayUtc) {
+    return { todayUtc, created: [], archived: [] }
+  }
+  return {
+    todayUtc,
+    created: Array.isArray(raw.created)
+      ? raw.created.filter((c) => c && typeof c.id === "string" && nowTs - c.ts <= INDEX_LAG_GRACE_MS)
+      : [],
+    archived: Array.isArray(raw.archived)
+      ? raw.archived.filter((a) => a && typeof a.id === "string" && nowTs - a.ts <= INDEX_LAG_GRACE_MS)
+      : [],
+  }
+}
+
+function saveRecentMutations(mut: RecentTodayMutations): void {
+  if (mut.created.length === 0 && mut.archived.length === 0) {
+    Storage.remove(RECENT_MUTATIONS_KEY)
+  } else {
+    Storage.set(RECENT_MUTATIONS_KEY, mut)
+  }
+}
+
+function recordCreatedHabitPage(todayUtc: number, habitId: string, pageId: string): void {
+  const mut = getRecentMutations(todayUtc)
+  const nId = normId(pageId)
+  mut.created = mut.created.filter((c) => normId(c.id) !== nId)
+  mut.archived = mut.archived.filter((a) => normId(a.id) !== nId)
+  mut.created.push({ id: pageId, habitId, ts: Date.now() })
+  saveRecentMutations(mut)
+}
+
+function recordArchivedHabitPage(todayUtc: number, pageId: string): void {
+  const mut = getRecentMutations(todayUtc)
+  const nId = normId(pageId)
+  mut.created = mut.created.filter((c) => normId(c.id) !== nId)
+  mut.archived = mut.archived.filter((a) => normId(a.id) !== nId)
+  mut.archived.push({ id: pageId, ts: Date.now() })
+  saveRecentMutations(mut)
+}
+
+/**
+ * Combines Notion's queried today rows with recently confirmed local creations/archivals
+ * (60s grace window) so brief Notion search-index lag never causes duplicate writes or UI flicker.
+ */
+function mergeTodayEntriesWithRecentMutations(
+  todayUtc: number,
+  queriedByHabit: Map<string, { ts: number; id: string }[]>
+): Map<string, { ts: number; id: string }[]> {
+  const mut = getRecentMutations(todayUtc)
+  const archivedNorm = new Set(mut.archived.map((a) => normId(a.id)))
+  const queriedNorm = new Set<string>()
+  const merged = new Map<string, { ts: number; id: string }[]>()
+
+  for (const [habitId, list] of queriedByHabit.entries()) {
+    const kept: { ts: number; id: string }[] = []
+    for (const entry of list) {
+      const nId = normId(entry.id)
+      queriedNorm.add(nId)
+      if (!archivedNorm.has(nId)) {
+        kept.push(entry)
+      }
+    }
+    if (kept.length > 0) {
+      merged.set(habitId, kept)
+    }
+  }
+
+  const stillUnindexedCreated: RecentCreatedPage[] = []
+  for (const c of mut.created) {
+    const nId = normId(c.id)
+    if (archivedNorm.has(nId)) {
+      continue
+    }
+    if (queriedNorm.has(nId)) {
+      // Notion query index now includes this created page -> no longer needed in grace ledger
+      continue
+    }
+    stillUnindexedCreated.push(c)
+    const list = merged.get(c.habitId) || []
+    list.push({ ts: c.ts, id: c.id })
+    merged.set(c.habitId, list)
+  }
+
+  saveRecentMutations({
+    todayUtc,
+    created: stillUnindexedCreated,
+    archived: mut.archived,
+  })
+
+  for (const [habitId, list] of merged.entries()) {
+    list.sort((a, b) => a.ts - b.ts)
+    merged.set(habitId, list)
+  }
+
+  return merged
+}
+
+async function tryAcquireSyncLease(ownerId: string): Promise<boolean> {
+  const nowTs = Date.now()
+  const cur = Storage.get<SyncLease>(SYNC_LOCK_KEY)
+  if (cur && cur.ownerId !== ownerId && nowTs < cur.expiresAt) {
+    return false
+  }
+  Storage.set(SYNC_LOCK_KEY, { ownerId, expiresAt: nowTs + SYNC_LEASE_TTL_MS })
+  await sleepMs(20)
+  const verify = Storage.get<SyncLease>(SYNC_LOCK_KEY)
+  return verify?.ownerId === ownerId
+}
+
+function renewSyncLease(ownerId: string): boolean {
+  const nowTs = Date.now()
+  const cur = Storage.get<SyncLease>(SYNC_LOCK_KEY)
+  if (cur && cur.ownerId !== ownerId && nowTs < cur.expiresAt) {
+    return false
+  }
+  Storage.set(SYNC_LOCK_KEY, { ownerId, expiresAt: nowTs + SYNC_LEASE_TTL_MS })
+  return true
+}
+
+function releaseSyncLease(ownerId: string): void {
+  const cur = Storage.get<SyncLease>(SYNC_LOCK_KEY)
+  if (cur?.ownerId === ownerId) {
+    Storage.remove(SYNC_LOCK_KEY)
+  }
+}
+
+class NotionAuthPermissionError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = "NotionAuthPermissionError"
+  }
+}
+
+async function fetchWithRateLimitRetry(
+  url: string,
+  options: Record<string, any>,
+  maxRetries = 2
+): Promise<any> {
+  for (let attempt = 0; ; attempt++) {
+    const res = await fetch(url, options)
+    if (res.status === 429 && attempt < maxRetries) {
+      const retryHeader = Number(res.headers?.get?.("retry-after") || 0)
+      const waitMs = retryHeader > 0 ? Math.min(4000, retryHeader * 1000) : 700 * (attempt + 1)
+      await sleepMs(waitMs)
+      continue
+    }
+    return res
+  }
+}
+
 export async function createHabitLog(token: string, habitId: string): Promise<string | null> {
-  const res = await fetch("https://api.notion.com/v1/pages", {
+  const res = await fetchWithRateLimitRetry("https://api.notion.com/v1/pages", {
     method: "POST",
     timeout: 10,
     headers: {
@@ -231,10 +445,13 @@ export async function createHabitLog(token: string, habitId: string): Promise<st
   })
 
   if (res.status === 401) {
-    throw new Error("Token ungültig – bitte in Notion-Dashboard neu speichern.")
+    throw new NotionAuthPermissionError("Token ungültig – bitte in Notion-Dashboard neu speichern.")
   }
   if (res.status === 403 || res.status === 404) {
-    throw new Error("Schreibrecht fehlt („Inhalte einfügen“ in Notion prüfen).")
+    throw new NotionAuthPermissionError("Schreibrecht fehlt („Inhalte einfügen“ in Notion prüfen).")
+  }
+  if (res.status === 429) {
+    throw new Error("Zu viele Notion-Abfragen – wird automatisch nachgeholt.")
   }
   if (!res.ok) {
     throw new Error(`Speichern fehlgeschlagen (HTTP ${res.status}).`)
@@ -248,7 +465,7 @@ export async function createHabitLog(token: string, habitId: string): Promise<st
 }
 
 export async function archiveHabitLog(token: string, pageId: string): Promise<void> {
-  const res = await fetch(`https://api.notion.com/v1/pages/${pageId}`, {
+  const res = await fetchWithRateLimitRetry(`https://api.notion.com/v1/pages/${pageId}`, {
     method: "PATCH",
     timeout: 10,
     headers: {
@@ -260,10 +477,26 @@ export async function archiveHabitLog(token: string, pageId: string): Promise<vo
   })
 
   if (res.status === 401) {
-    throw new Error("Token ungültig – bitte in Notion-Dashboard neu speichern.")
+    throw new NotionAuthPermissionError("Token ungültig – bitte in Notion-Dashboard neu speichern.")
   }
   if (res.status === 403 || res.status === 404) {
-    throw new Error("Löschen braucht „Inhalte aktualisieren“ in Notion.")
+    throw new NotionAuthPermissionError("Löschen braucht „Inhalte aktualisieren“ in Notion.")
+  }
+  if (res.status === 400 || res.status === 409) {
+    let detail = ""
+    try {
+      const err = await res.json()
+      detail = String(err?.message || "").toLowerCase()
+    } catch {
+      // fall through
+    }
+    if (detail.includes("archived") || detail.includes("unarchive") || detail.includes("trash")) {
+      // Page is already archived in Notion -> idempotent success
+      return
+    }
+  }
+  if (res.status === 429) {
+    throw new Error("Zu viele Notion-Abfragen – wird automatisch nachgeholt.")
   }
   if (!res.ok) {
     throw new Error(`Löschen fehlgeschlagen (HTTP ${res.status}).`)
@@ -275,7 +508,7 @@ async function queryDataSource(id: string, token: string, body: Record<string, a
   let cursor: string | null = null
 
   do {
-    const res = await fetch(`https://api.notion.com/v1/data_sources/${id}/query`, {
+    const res = await fetchWithRateLimitRetry(`https://api.notion.com/v1/data_sources/${id}/query`, {
       method: "POST",
       timeout: 10,
       headers: {
@@ -291,10 +524,10 @@ async function queryDataSource(id: string, token: string, body: Record<string, a
     })
 
     if (res.status === 401) {
-      throw new Error("Token ungültig. Öffne Notion-Dashboard in Scripting.")
+      throw new NotionAuthPermissionError("Token ungültig. Öffne Notion-Dashboard in Scripting.")
     }
     if (res.status === 403 || res.status === 404) {
-      throw new Error("Keine Lesefreigabe für beide Notion-Datenbanken.")
+      throw new NotionAuthPermissionError("Keine Lesefreigabe für beide Notion-Datenbanken.")
     }
     if (res.status === 429) {
       throw new Error("Zu viele Notion-Abfragen – bitte kurz warten.")
@@ -344,6 +577,47 @@ function parseHabitRow(row: any): CachedHabit {
   }
 }
 
+async function queryTodayHabitEntries(
+  token: string,
+  todayUtc: number
+): Promise<Map<string, { ts: number; id: string }[]>> {
+  const records = await queryDataSource(LOG_ID, token, {
+    filter: {
+      and: [
+        {
+          timestamp: "created_time",
+          created_time: { on_or_after: new Date(todayUtc - DAY_MS).toISOString() },
+        },
+        {
+          timestamp: "created_time",
+          created_time: { before: new Date(todayUtc + 2 * DAY_MS).toISOString() },
+        },
+      ],
+    },
+  })
+
+  const rawTodayByHabit = new Map<string, { ts: number; id: string }[]>()
+  for (const r of records) {
+    if (r.archived || r.in_trash) continue
+    const createdDate = new Date(r.created_time)
+    if (dateKey(createdDate) !== todayUtc) continue
+    const prop = r.properties?.Gewohnheit
+    if (!Array.isArray(prop?.relation) || prop.has_more) {
+      throw new Error("Die Gewohnheiten-Verknüpfungen sind nicht vollständig lesbar.")
+    }
+    const ts = createdDate.getTime()
+    for (const rel of prop.relation) {
+      if (typeof rel?.id === "string") {
+        const list = rawTodayByHabit.get(rel.id) || []
+        list.push({ ts, id: r.id })
+        rawTodayByHabit.set(rel.id, list)
+      }
+    }
+  }
+
+  return mergeTodayEntriesWithRecentMutations(todayUtc, rawTodayByHabit)
+}
+
 export async function fetchFreshSnapshot(token: string, now: Date): Promise<CachedSnapshot> {
   const todayUtc = dateKey(now)
   const todayWeekdayIndex = (new Date(todayUtc).getUTCDay() + 6) % 7
@@ -379,7 +653,7 @@ export async function fetchFreshSnapshot(token: string, now: Date): Promise<Cach
   }
 
   const byID = new Map(habits.map((h) => [h.id, h]))
-  const todayEntriesByHabit = new Map<string, { ts: number; id: string }[]>()
+  const rawTodayEntriesByHabit = new Map<string, { ts: number; id: string }[]>()
   let inWeek = 0
   let matched = 0
 
@@ -397,11 +671,12 @@ export async function fetchFreshSnapshot(token: string, now: Date): Promise<Cach
     for (const rel of prop.relation) {
       const h = byID.get(rel.id)
       if (h) {
-        h.weekCounts[dIdx]++
         if (dIdx === todayWeekdayIndex) {
-          const list = todayEntriesByHabit.get(h.id) || []
+          const list = rawTodayEntriesByHabit.get(h.id) || []
           list.push({ ts, id: r.id })
-          todayEntriesByHabit.set(h.id, list)
+          rawTodayEntriesByHabit.set(h.id, list)
+        } else {
+          h.weekCounts[dIdx]++
         }
         matched++
       }
@@ -412,23 +687,20 @@ export async function fetchFreshSnapshot(token: string, now: Date): Promise<Cach
     throw new Error("Keine passenden Verknüpfungen lesbar. Prüfe Freigabe und Protokoll.")
   }
 
+  // Merge today's queried rows with 60s local mutation ledger (guards against Notion index lag)
+  const mergedTodayEntries = mergeTodayEntriesWithRecentMutations(todayUtc, rawTodayEntriesByHabit)
   for (const h of habits) {
-    const entries = todayEntriesByHabit.get(h.id)
-    if (entries && entries.length > 0) {
-      entries.sort((a, b) => a.ts - b.ts)
-      h.todayPageIds = entries.map((e) => e.id)
-    }
+    const entries = mergedTodayEntries.get(h.id) || []
+    h.todayPageIds = entries.map((e) => e.id)
+    h.weekCounts[todayWeekdayIndex] = entries.length
   }
 
-  // Overlay any not-yet-flushed background queue ops onto today's count
-  for (const op of getPendingHabitOps()) {
-    const h = byID.get(op.habitId)
+  // Override today's count directly with any unreconciled desired target (NEVER additive, zero double-counting)
+  const pendingTargets = getDesiredHabitTargets(todayUtc)
+  for (const target of Object.values(pendingTargets)) {
+    const h = byID.get(target.habitId)
     if (h) {
-      if (op.kind === "add") {
-        h.weekCounts[todayWeekdayIndex] = (h.weekCounts[todayWeekdayIndex] ?? 0) + 1
-      } else {
-        h.weekCounts[todayWeekdayIndex] = Math.max(0, (h.weekCounts[todayWeekdayIndex] ?? 0) - 1)
-      }
+      h.weekCounts[todayWeekdayIndex] = Math.max(0, target.targetCount)
     }
   }
 
@@ -440,93 +712,120 @@ export async function fetchFreshSnapshot(token: string, now: Date): Promise<Cach
   }
 }
 
-export async function flushPendingHabitOps(
-  token: string,
+export interface ReconcileOptions {
+  waitForLock?: boolean
   onFatalErrorReload?: () => void
+}
+
+/**
+ * Idempotently reconciles Notion's actual today log rows to match `DESIRED_TARGETS_KEY`.
+ * Safe against mid-request iOS AppIntent suspension, retries, and concurrent widget reloads.
+ */
+export async function reconcileHabitTargets(
+  token: string,
+  options?: ReconcileOptions
 ): Promise<void> {
-  const run = inMemoryFlushChain.then(async () => {
-    for (let guard = 0; guard < 25; guard++) {
-      const nowTs = Date.now()
-      const ops = getPendingHabitOps()
-      const nextIdx = ops.findIndex(
-        (o) => !o.sendingAt || nowTs - o.sendingAt >= SENDING_CLAIM_TTL_MS
-      )
-      if (nextIdx === -1) break
+  const waitForLock = Boolean(options?.waitForLock)
+  const onFatalErrorReload = options?.onFatalErrorReload
 
-      const target = { ...ops[nextIdx], sendingAt: nowTs }
-      ops[nextIdx] = target
-      savePendingHabitOps(ops)
+  const run = inMemorySyncChain.then(async () => {
+    const todayCheck = dateKey(new Date())
+    if (Object.keys(getDesiredHabitTargets(todayCheck)).length === 0) {
+      return
+    }
 
-      try {
-        if (target.kind === "add") {
-          const createdId = await createHabitLog(token, target.habitId)
-          if (createdId) {
-            const latestSnap = getCachedSnapshot(new Date())
-            const h = latestSnap?.habits.find((item) => item.id === target.habitId)
-            if (latestSnap && h) {
-              const pendingIdx = h.todayPageIds.indexOf("pending")
-              if (pendingIdx >= 0) {
-                h.todayPageIds[pendingIdx] = createdId
-              } else {
-                h.todayPageIds.push(createdId)
+    const ownerId = `${Date.now()}-${Math.random().toString(36).slice(2, 9)}`
+    const deadline = Date.now() + (waitForLock ? SYNC_LEASE_TTL_MS + 1500 : 3500)
+    let acquired = false
+
+    while (Date.now() <= deadline) {
+      if (Object.keys(getDesiredHabitTargets(dateKey(new Date()))).length === 0) {
+        return
+      }
+      if (await tryAcquireSyncLease(ownerId)) {
+        acquired = true
+        break
+      }
+      await sleepMs(180)
+    }
+
+    if (!acquired) {
+      return
+    }
+
+    try {
+      for (let pass = 0; pass < 10; pass++) {
+        const todayUtc = dateKey(new Date())
+        const targetsMap = getDesiredHabitTargets(todayUtc)
+        const targetList = Object.values(targetsMap)
+        if (targetList.length === 0) break
+
+        if (!renewSyncLease(ownerId)) return
+
+        const entriesByHabit = await queryTodayHabitEntries(token, todayUtc)
+
+        for (const initial of targetList) {
+          const habitId = initial.habitId
+          const entries = [...(entriesByHabit.get(habitId) || [])]
+
+          for (let step = 0; step < 30; step++) {
+            const latest = getDesiredHabitTargets(todayUtc)[habitId]
+            if (!latest) break
+
+            const desiredCount = Math.max(0, latest.targetCount)
+            const actualCount = entries.length
+
+            if (actualCount === desiredCount) {
+              clearDesiredHabitTargetIfRevMatches(habitId, todayUtc, latest.rev)
+              break
+            }
+
+            if (!renewSyncLease(ownerId)) return
+
+            if (actualCount < desiredCount) {
+              const createdId = await createHabitLog(token, habitId)
+              if (!createdId) {
+                // Re-query on next pass so we always track real Notion page IDs
+                break
               }
-              saveSnapshot(latestSnap)
+              const nowTs = Date.now()
+              recordCreatedHabitPage(todayUtc, habitId, createdId)
+              entries.push({ ts: nowTs, id: createdId })
+            } else {
+              const victim = entries.pop()
+              if (!victim) break
+              await archiveHabitLog(token, victim.id)
+              recordArchivedHabitPage(todayUtc, victim.id)
             }
           }
-        } else {
-          let pageIdToArchive: string | null = null
-          const latestSnap = getCachedSnapshot(new Date())
-          const h = latestSnap?.habits.find((item) => item.id === target.habitId)
-          if (h && h.todayPageIds.length > 0) {
-            const candidate = h.todayPageIds.pop() || null
-            if (latestSnap) saveSnapshot(latestSnap)
-            if (candidate && candidate !== "pending") {
-              pageIdToArchive = candidate
-            }
-          }
-          if (!pageIdToArchive) {
-            const freshLookup = await fetchFreshSnapshot(token, new Date())
-            const freshHabit = freshLookup.habits.find((item) => item.id === target.habitId)
-            pageIdToArchive = freshHabit?.todayPageIds.pop() || null
-          }
-          if (pageIdToArchive) {
-            await archiveHabitLog(token, pageIdToArchive)
-          }
-        }
 
-        const remaining = getPendingHabitOps().filter((o) => o.opId !== target.opId)
-        savePendingHabitOps(remaining)
-        setLastActionError(null)
-      } catch (e: any) {
-        const msg = String(e?.message || "Fehler beim Speichern in Notion.")
-        const isPermOrAuth =
-          msg.includes("Token") || msg.includes("Schreibrecht") || msg.includes("Löschen braucht") || msg.includes("HTTP 4")
-
-        if (isPermOrAuth) {
-          const remaining = getPendingHabitOps().filter((o) => o.opId !== target.opId)
-          savePendingHabitOps(remaining)
-          setLastActionError(msg)
-          try {
-            clearOptimisticRender()
-            const rollback = await fetchFreshSnapshot(token, new Date())
-            saveSnapshot(rollback)
-            markOptimisticRender()
-          } catch {
-            // ignore offline
-          }
-          onFatalErrorReload?.()
-        } else {
-          const updated = getPendingHabitOps().map((o) =>
-            o.opId === target.opId ? { ...o, sendingAt: undefined } : o
-          )
-          savePendingHabitOps(updated)
-          break
+          entriesByHabit.set(habitId, entries)
+          setLastActionError(null)
         }
       }
+    } catch (e: any) {
+      const msg = String(e?.message || "Fehler beim Speichern in Notion.")
+      if (e instanceof NotionAuthPermissionError) {
+        Storage.remove(DESIRED_TARGETS_KEY)
+        setLastActionError(msg)
+        try {
+          clearOptimisticRender()
+          const rollback = await fetchFreshSnapshot(token, new Date())
+          saveSnapshot(rollback)
+          markOptimisticRender()
+        } catch {
+          // ignore offline during rollback
+        }
+        onFatalErrorReload?.()
+      }
+      // For transient network / offline / 429 errors, keep DESIRED_TARGETS_KEY intact:
+      // idempotent target reconciliation will converge cleanly on the next sync pass.
+    } finally {
+      releaseSyncLease(ownerId)
     }
   })
 
-  inMemoryFlushChain = run.catch(() => {})
+  inMemorySyncChain = run.catch(() => {})
   await run
 }
 
@@ -646,7 +945,11 @@ export function snapshotToDashboardData(snap: CachedSnapshot): DashboardData {
   }
 }
 
-export async function loadDashboardData(token: string, now: Date, allowOptimisticCache: boolean): Promise<DashboardData> {
+export async function loadDashboardData(
+  token: string,
+  now: Date,
+  allowOptimisticCache: boolean
+): Promise<DashboardData> {
   if (allowOptimisticCache && isOptimisticWindowActive()) {
     const cached = getCachedSnapshot(now)
     if (cached) {
@@ -654,7 +957,7 @@ export async function loadDashboardData(token: string, now: Date, allowOptimisti
     }
   }
 
-  await flushPendingHabitOps(token)
+  await reconcileHabitTargets(token, { waitForLock: true })
   const fresh = await fetchFreshSnapshot(token, now)
   saveSnapshot(fresh)
   return snapshotToDashboardData(fresh)
