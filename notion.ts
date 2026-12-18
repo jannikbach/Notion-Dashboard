@@ -2,7 +2,7 @@ import { fetch } from "scripting"
 
 export const TOKEN_KEY = "notion.habit-dashboard.write-token.v1"
 export const LAST_ERROR_KEY = "notion.habit-dashboard.last-error.v2"
-export const SNAPSHOT_KEY = "notion.habit-dashboard.snapshot.v2"
+export const SNAPSHOT_KEY = "notion.habit-dashboard.snapshot.v3"
 export const OPTIMISTIC_TS_KEY = "notion.habit-dashboard.optimistic-ts.v2"
 export const OP_SEQ_KEY = "notion.habit-dashboard.op-seq.v2"
 
@@ -11,6 +11,7 @@ export const DESIRED_TARGETS_KEY = "notion.habit-dashboard.desired-targets.v3"
 export const RECENT_MUTATIONS_KEY = "notion.habit-dashboard.recent-mutations.v3"
 export const SYNC_LOCK_KEY = "notion.habit-dashboard.sync-lock.v3"
 const LEGACY_PENDING_OPS_KEY = "notion.habit-dashboard.pending-ops.v2"
+const LEGACY_SNAPSHOT_KEY = "notion.habit-dashboard.snapshot.v2"
 
 export interface DesiredHabitTarget {
   habitId: string
@@ -133,6 +134,9 @@ function clearLegacyPendingQueue(): void {
   if (Storage.get(LEGACY_PENDING_OPS_KEY) !== undefined && Storage.get(LEGACY_PENDING_OPS_KEY) !== null) {
     Storage.remove(LEGACY_PENDING_OPS_KEY)
   }
+  if (Storage.get(LEGACY_SNAPSHOT_KEY) !== undefined && Storage.get(LEGACY_SNAPSHOT_KEY) !== null) {
+    Storage.remove(LEGACY_SNAPSHOT_KEY)
+  }
 }
 
 export function getSavedToken(): string | null {
@@ -158,6 +162,79 @@ export function setLastActionError(msg: string | null): void {
 export function dateKey(date: Date): number {
   const parts = Object.fromEntries(dateFmt.formatToParts(date).map((x) => [x.type, x.value]))
   return Date.UTC(+parts.year, +parts.month - 1, +parts.day)
+}
+
+function isoDateFromUtc(dayUtc: number): string {
+  return new Date(dayUtc).toISOString().slice(0, 10)
+}
+
+/**
+ * Queries Notion log entries whose explicit `Datum` property falls in `[startDayUtc, endDayUtcInclusive]`
+ * OR (only when `Datum` is empty) whose `created_time` falls in that range.
+ * Includes a ±1 day buffer for timezone offsets; exact `Europe/Berlin` day classification runs via `resolveLogEntryDate`.
+ */
+function buildLogDateRangeFilter(startDayUtc: number, endDayUtcInclusive: number): Record<string, any> {
+  const minDateStr = isoDateFromUtc(startDayUtc - DAY_MS)
+  const maxDateStr = isoDateFromUtc(endDayUtcInclusive + DAY_MS)
+  const minCreatedIso = new Date(startDayUtc - DAY_MS).toISOString()
+  const maxCreatedIso = new Date(endDayUtcInclusive + 2 * DAY_MS).toISOString()
+
+  return {
+    or: [
+      {
+        and: [
+          { property: "Datum", date: { on_or_after: minDateStr } },
+          { property: "Datum", date: { on_or_before: maxDateStr } },
+        ],
+      },
+      {
+        and: [
+          { property: "Datum", date: { is_empty: true } },
+          { timestamp: "created_time", created_time: { on_or_after: minCreatedIso } },
+          { timestamp: "created_time", created_time: { before: maxCreatedIso } },
+        ],
+      },
+    ],
+  }
+}
+
+/**
+ * Resolves the effective calendar day (`Date.UTC(y, m, d)` in `Europe/Berlin`) of a log entry:
+ * `Datum` always takes precedence; `created_time` ("Erstellt am") is used only when `Datum` is empty.
+ */
+export function resolveLogEntryDate(r: any): { dayUtc: number; sortTs: number } | null {
+  const createdTs = r?.created_time ? new Date(r.created_time).getTime() : NaN
+  const rawDatum =
+    typeof r?.properties?.Datum?.date?.start === "string"
+      ? r.properties.Datum.date.start.trim()
+      : ""
+
+  if (rawDatum) {
+    const dateOnly = /^(\d{4})-(\d{2})-(\d{2})$/.exec(rawDatum)
+    if (dateOnly) {
+      const dayUtc = Date.UTC(+dateOnly[1], +dateOnly[2] - 1, +dateOnly[3])
+      return {
+        dayUtc,
+        sortTs: Number.isFinite(createdTs) ? createdTs : dayUtc,
+      }
+    }
+    const parsedDatum = new Date(rawDatum)
+    if (!Number.isNaN(parsedDatum.getTime())) {
+      return {
+        dayUtc: dateKey(parsedDatum),
+        sortTs: parsedDatum.getTime(),
+      }
+    }
+  }
+
+  if (Number.isFinite(createdTs)) {
+    return {
+      dayUtc: dateKey(new Date(createdTs)),
+      sortTs: createdTs,
+    }
+  }
+
+  return null
 }
 
 export function getCachedSnapshot(now: Date): CachedSnapshot | null {
@@ -541,7 +618,9 @@ async function queryDataSource(id: string, token: string, body: Record<string, a
     }
 
     if (!res.ok || !data || !Array.isArray(data.results)) {
-      throw new Error("Notion konnte nicht gelesen werden.")
+      const err: any = new Error("Notion konnte nicht gelesen werden.")
+      err.status = res.status
+      throw err
     }
 
     rows.push(...data.results)
@@ -577,39 +656,53 @@ function parseHabitRow(row: any): CachedHabit {
   }
 }
 
+async function queryLogEntriesInRange(
+  token: string,
+  startDayUtc: number,
+  endDayUtcInclusive: number
+): Promise<any[]> {
+  try {
+    return await queryDataSource(LOG_ID, token, {
+      filter: buildLogDateRangeFilter(startDayUtc, endDayUtcInclusive),
+    })
+  } catch (e: any) {
+    if (e?.status !== 400) throw e
+    return await queryDataSource(LOG_ID, token, {
+      filter: {
+        and: [
+          {
+            timestamp: "created_time",
+            created_time: { on_or_after: new Date(startDayUtc - DAY_MS).toISOString() },
+          },
+          {
+            timestamp: "created_time",
+            created_time: { before: new Date(endDayUtcInclusive + 2 * DAY_MS).toISOString() },
+          },
+        ],
+      },
+    })
+  }
+}
+
 async function queryTodayHabitEntries(
   token: string,
   todayUtc: number
 ): Promise<Map<string, { ts: number; id: string }[]>> {
-  const records = await queryDataSource(LOG_ID, token, {
-    filter: {
-      and: [
-        {
-          timestamp: "created_time",
-          created_time: { on_or_after: new Date(todayUtc - DAY_MS).toISOString() },
-        },
-        {
-          timestamp: "created_time",
-          created_time: { before: new Date(todayUtc + 2 * DAY_MS).toISOString() },
-        },
-      ],
-    },
-  })
+  const records = await queryLogEntriesInRange(token, todayUtc, todayUtc)
 
   const rawTodayByHabit = new Map<string, { ts: number; id: string }[]>()
   for (const r of records) {
     if (r.archived || r.in_trash) continue
-    const createdDate = new Date(r.created_time)
-    if (dateKey(createdDate) !== todayUtc) continue
+    const resolved = resolveLogEntryDate(r)
+    if (!resolved || resolved.dayUtc !== todayUtc) continue
     const prop = r.properties?.Gewohnheit
     if (!Array.isArray(prop?.relation) || prop.has_more) {
       throw new Error("Die Gewohnheiten-Verknüpfungen sind nicht vollständig lesbar.")
     }
-    const ts = createdDate.getTime()
     for (const rel of prop.relation) {
       if (typeof rel?.id === "string") {
         const list = rawTodayByHabit.get(rel.id) || []
-        list.push({ ts, id: r.id })
+        list.push({ ts: resolved.sortTs, id: r.id })
         rawTodayByHabit.set(rel.id, list)
       }
     }
@@ -622,25 +715,13 @@ export async function fetchFreshSnapshot(token: string, now: Date): Promise<Cach
   const todayUtc = dateKey(now)
   const todayWeekdayIndex = (new Date(todayUtc).getUTCDay() + 6) % 7
   const weekStart = todayUtc - todayWeekdayIndex * DAY_MS
+  const weekEndInclusive = weekStart + 6 * DAY_MS
 
   const [rows, records] = await Promise.all([
     queryDataSource(HABITS_ID, token, {
       sorts: [{ property: "Reihenfolge", direction: "ascending" }],
     }),
-    queryDataSource(LOG_ID, token, {
-      filter: {
-        and: [
-          {
-            timestamp: "created_time",
-            created_time: { on_or_after: new Date(weekStart - DAY_MS).toISOString() },
-          },
-          {
-            timestamp: "created_time",
-            created_time: { before: new Date(weekStart + 8 * DAY_MS).toISOString() },
-          },
-        ],
-      },
-    }),
+    queryLogEntriesInRange(token, weekStart, weekEndInclusive),
   ])
 
   const rawName = (r: any) => (r.properties?.Name?.title || []).map((t: any) => t.plain_text).join("").trim()
@@ -659,21 +740,21 @@ export async function fetchFreshSnapshot(token: string, now: Date): Promise<Cach
 
   for (const r of records) {
     if (r.archived || r.in_trash) continue
-    const createdDate = new Date(r.created_time)
-    const dIdx = Math.round((dateKey(createdDate) - weekStart) / DAY_MS)
+    const resolved = resolveLogEntryDate(r)
+    if (!resolved) continue
+    const dIdx = Math.round((resolved.dayUtc - weekStart) / DAY_MS)
     if (!(dIdx >= 0 && dIdx < 7)) continue
     inWeek++
     const prop = r.properties?.Gewohnheit
     if (!Array.isArray(prop?.relation) || prop.has_more) {
       throw new Error("Die Gewohnheiten-Verknüpfungen sind nicht vollständig lesbar.")
     }
-    const ts = createdDate.getTime()
     for (const rel of prop.relation) {
       const h = byID.get(rel.id)
       if (h) {
         if (dIdx === todayWeekdayIndex) {
           const list = rawTodayEntriesByHabit.get(h.id) || []
-          list.push({ ts, id: r.id })
+          list.push({ ts: resolved.sortTs, id: r.id })
           rawTodayEntriesByHabit.set(h.id, list)
         } else {
           h.weekCounts[dIdx]++
